@@ -1,4 +1,5 @@
 import argparse
+import csv
 import json
 import math
 import os
@@ -756,10 +757,12 @@ def load_completed_prefix_ids(partial_dir: Path) -> set:
     return completed
 
 
-def write_json(path: Path, obj: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=2)
+def write_csv(path: Path, rows: Sequence[Dict[str, Any]], fieldnames: Sequence[str]) -> None:
+    with path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(fieldnames))
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({key: row.get(key, "") for key in fieldnames})
 
 
 def summarize_prefix_metrics(rows: Sequence[Dict[str, Any]], labels: Sequence[str]) -> List[Dict[str, Any]]:
@@ -931,7 +934,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--frame-resize-max", type=int, default=448)
     parser.add_argument("--audio-sample-rate", type=int, default=16000)
     parser.add_argument("--use-audio-in-video", type=str2bool, default=False)
-    parser.add_argument("--audio-only", type=str2bool, default=False, help="Skip video frame extraction and use audio only. Default False: the released fast axis consumes the audio prefix plus the single prefix frame.")
+    parser.add_argument("--audio-only", type=str2bool, default=True, help="Skip video frame extraction and use audio only, significantly faster.")
     parser.add_argument("--prefix-cache-dir", type=str, default="", help="Optional pre-extracted audio prefix cache directory.")
     parser.add_argument("--batch-size", type=int, default=1, help="Batch size for GPU inference. Increase to 2-4 for better GPU utilization on large-VRAM GPUs.")
     parser.add_argument("--prefetch-workers", type=int, default=0, help="Number of CPU prefetch threads for asset loading. 0=disabled, 2-4 recommended.")
@@ -1175,9 +1178,35 @@ def main() -> None:
     belief_change_summary = summarize_belief_changes(belief_changes)
 
     write_jsonl(output_dir / "prefix_predictions.jsonl", prediction_rows)
-    write_json(output_dir / "prefix_metrics.json", prefix_metrics)
+    write_csv(
+        output_dir / "prefix_metrics.csv",
+        prefix_metrics,
+        [
+            "prefix_tag",
+            "prefix_sec",
+            "num_samples",
+            "accuracy",
+            "macro_f1",
+            "avg_confidence",
+            "avg_entropy",
+            "avg_margin",
+            "avg_gold_prob",
+        ],
+    )
     write_jsonl(output_dir / "belief_changes.jsonl", belief_changes)
-    write_json(output_dir / "belief_change_summary.json", belief_change_summary)
+    write_csv(
+        output_dir / "belief_change_summary.csv",
+        belief_change_summary,
+        [
+            "event",
+            "count",
+            "ratio",
+            "avg_delta_gold_prob",
+            "avg_delta_entropy",
+            "avg_delta_margin",
+            "transition_breakdown",
+        ],
+    )
     export_cases(case_dir, belief_changes, args.export_case_count)
 
     summary = {

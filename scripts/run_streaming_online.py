@@ -7,14 +7,15 @@ audio prefix (1.5 s start, 1.0 s stride, plus the full clip), builds the
 
   action = softmax(commit, wait, reinterpret)
 
-  * commit      -> final = current fast-prefix prediction.
+  * commit      -> final = current fast-prefix prediction,
+                   decision time = this prefix seconds.
   * wait        -> keep accumulating the next prefix.
-  * reinterpret -> invoke the slow axis once the full clip has arrived,
-                   final = slow output.
+  * reinterpret -> invoke the slow axis once the full clip has arrived
+                   (decision time = full clip duration), final = slow output.
 
 The script chains the released fast/slow checkpoints and the three-action
 policy bundle (assets/), and reports the paper's streaming metrics: accuracy,
-slow-call rate.
+slow-call rate, average decision time, normalized decision ratio.
 
 The fast axis scores each prefix from audio plus the single prefix-frame
 (sampled at prefix_time = prefix - 1 ms, long side <= 448), matching the
@@ -32,6 +33,14 @@ When `--prefix-cache-dir` points at the pre-extracted audio/frame cache the
 offline fast-belief script produces (audio.npy + frame.png layout), per-prefix
 assets are loaded from the cache for bit-exact agreement with the offline
 trajectory; otherwise they are decoded live from the clips.
+
+Operating point: the calibrated tau comes from `scripts/apply_trigger.py`'s
+`trigger_sweep.csv` (pick RR ~= 0.556). The released 815-set value is about
+0.13; the legacy `dominance_tau=0.06` in the original bundle is a packaging
+error and is rejected by default. `wait` is only a deferral action at
+intermediate prefixes; at the final prefix it has no next prefix and is never
+selected. Use `--wait-first` to make the wait head operational in incremental
+mode.
 """
 
 import argparse
@@ -39,7 +48,7 @@ import json
 import os
 import sys
 import warnings
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -247,13 +256,35 @@ def build_prefix_list(duration: float, min_sec: float, step: float, include_full
     return out
 
 
-def decide_action(proba, tau):
+def decide_action(proba, tau, is_final=False, wait_first=False, rule="dominance"):
     """Three-action decision from the policy softmax over
-    {commit, wait, reinterpret}. Reinterpret dominates when its share of
-    (commit + reinterpret) passes tau — the same rule the offline
-    apply_trigger sweep uses to select the operating point.
+    {commit, wait, reinterpret}.
+
+    ``rule="dominance"`` (default) is the released / Table-1 rule: reinterpret
+    wins when its share of (commit + reinterpret) passes ``tau`` — the same
+    rule the offline ``apply_trigger`` sweep uses. This is what the paper's
+    reported numbers were produced with.
+
+    ``rule="argmax"`` follows the paper text literally (top-1 of the three
+    actions). It is provided for transparency/ablation; on the 815 matched set
+    argmax yields a much lower RR (~2%) and does not reproduce Table 1.
+
+    At the final prefix there is no next prefix to wait for, so ``wait`` is
+    never returned there under either rule; the final decision is commit vs
+    reinterpret (a raw argmax wait resolves to reinterpret, following the
+    training-label convention). ``wait_first`` lets an intermediate prefix
+    whose argmax is ``wait`` defer the decision under the dominance rule; under
+    argmax this happens naturally.
     """
+    if rule == "argmax":
+        action = raw_policy_action(proba)
+        if action == "wait":
+            return "reinterpret" if is_final else "wait"
+        return action
+
     p_co, p_wa, p_re = float(proba[0]), float(proba[1]), float(proba[2])
+    if wait_first and not is_final and p_wa >= max(p_co, p_re):
+        return "wait"
     dom = p_re / (p_re + p_co) if (p_re + p_co) > 0 else 0.0
     if dom >= tau:
         return "reinterpret"
@@ -262,21 +293,44 @@ def decide_action(proba, tau):
     return "wait"
 
 
+def raw_policy_action(proba):
+    """Raw top-1 action of the three-action head (paper eq.10 argmax).
+
+    This is the action distribution the policy head actually produces. At the
+    final prefix a raw ``wait`` has no next prefix; following the training
+    label convention it resolves to reinterpret (slow), so the reported
+    ``policy_action`` can be ``wait`` while ``routing_action`` is
+    ``reinterpret``.
+    """
+    p_co, p_wa, p_re = float(proba[0]), float(proba[1]), float(proba[2])
+    if p_wa >= max(p_co, p_re):
+        return "wait"
+    if p_re >= p_co:
+        return "reinterpret"
+    return "commit"
+
+
 def slow_infer(processor, model, sample, fps, max_pixels, device):
     prompt_text = build_slow_prompt(sample, LABELS)
-    inputs = build_slow_inputs(processor, sample, prompt_text, fps, max_pixels, device, use_audio_in_video=True)
+    # Online streaming has no future clip yet, so next-context audio is not fed.
+    # Keep use_audio_in_video=False to match the paper's slow training.
+    inputs = build_slow_inputs(
+        processor, sample, prompt_text, fps, max_pixels, device,
+        use_audio_in_video=False, include_next_audio=False,
+    )
     with torch.no_grad():
         generated = model.generate(
             **inputs, max_new_tokens=96, temperature=0.1,
             pad_token_id=processor.tokenizer.pad_token_id,
             eos_token_id=processor.tokenizer.eos_token_id,
-            use_audio_in_video=True,
+            use_audio_in_video=False,
         )
     trimmed = generated[:, inputs["input_ids"].shape[1]:]
     raw = processor.tokenizer.batch_decode(trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0].strip()
     parsed = parse_json_response(raw)
     pred = str(parsed.get("final_emotion") or parsed.get("corrected_emotion") or "").strip().lower()
-    return (pred if pred in LABELS else "neutral"), raw
+    new_summary = str(parsed.get("new_summary") or "").strip()
+    return (pred if pred in LABELS else "neutral"), raw, new_summary
 
 
 def main() -> None:
@@ -296,6 +350,13 @@ def main() -> None:
     ap.add_argument("--fps", type=int, default=2)
     ap.add_argument("--max-pixels", type=int, default=28224)
     ap.add_argument("--commit-tau", type=float, default=None, help="Reinterpret-dominance margin; default uses the bundle operating point.")
+    ap.add_argument("--wait-first", action="store_true",
+                    help="In incremental mode, let an intermediate prefix whose argmax is wait defer the decision "
+                         "(makes the wait head operational). No effect on final-prefix decisions.")
+    ap.add_argument("--decision-rule", choices=["dominance", "argmax"], default="dominance",
+                    help="dominance: released/Table-1 rule p_re/(p_re+p_co) >= tau. "
+                         "argmax: literal three-action top-1 from the paper text; a final-prefix "
+                         "wait still resolves to reinterpret (no next prefix).")
     ap.add_argument("--decision-mode", choices=["incremental", "full_trajectory"], default="incremental",
                     help="incremental: decide at every arriving prefix (true streaming). "
                          "full_trajectory: run all prefixes first, then decide once on the complete "
@@ -314,11 +375,31 @@ def main() -> None:
 
     bundle = joblib.load(Path(args.policy_bundle))
     feature_names = list(bundle["feature_names"])
-    # Bundle operating points use `dominance_tau` (policy_paper_serial) or the
-    # legacy `margin_tau` (policy3_three_action); --commit-tau overrides both.
-    operating_point = bundle.get("operating_point", {}) or {}
-    default_tau = operating_point.get("dominance_tau", operating_point.get("margin_tau", 0.5))
-    tau = args.commit_tau if args.commit_tau is not None else float(default_tau)
+    op = bundle.get("operating_point", {}) or {}
+    stored_tau = op.get("dominance_tau", op.get("margin_tau"))
+    if args.commit_tau is not None:
+        tau = float(args.commit_tau)
+    elif stored_tau is not None:
+        tau = float(stored_tau)
+        # The calibrated sweep is [0.1, 0.9]. A stored value outside that range
+        # cannot have come from apply_trigger.py and is a packaging error.
+        if not (0.1 <= tau <= 0.9):
+            raise SystemExit(
+                f"[ERROR] policy bundle operating_point tau={tau} is outside the calibrated "
+                "sweep [0.1, 0.9]. The bundle metadata is inconsistent.\n"
+                "Run scripts/apply_trigger.py on your trajectory samples and pass the "
+                "tau from trigger_sweep.csv at RR~=0.556 via --commit-tau <tau> "
+                "(the released 815-set operating point is about 0.13)."
+            )
+    else:
+        tau = 0.5
+        print("[WARN] bundle has no operating_point; defaulting tau=0.5. "
+              "Pass --commit-tau from apply_trigger.py's trigger_sweep.csv.", flush=True)
+
+    if args.decision_mode == "incremental":
+        print("[INFO] decision-mode=incremental is true streaming; its RR differs from the "
+              "final-prefix table. For Table-1 reproduction use "
+              "--decision-mode full_trajectory.", flush=True)
 
     dev = torch.device(args.device)
     fast_proc, fast_model = load_qwen_omni(args.fast_model_path, args.fast_adapter_path, dev)
@@ -400,8 +481,11 @@ def main() -> None:
 
             traj = []
             final_pred = None
+            decision_time = None
             source = None
             actions = []
+            policy_action = None
+            routing_action = None
 
             def policy_feature_proba(trajectory):
                 feats = trajectory_features(trajectory, duration)
@@ -430,7 +514,8 @@ def main() -> None:
                     "dialogue": dialogue,
                     "prev_summary": prev_summary,
                 }
-                return slow_infer(slow_proc, slow_model, slow_sample, args.fps, args.max_pixels, dev)
+                pred, raw, new_s = slow_infer(slow_proc, slow_model, slow_sample, args.fps, args.max_pixels, dev)
+                return pred, new_s
 
             if args.decision_mode == "full_trajectory":
                 # Offline-equivalent protocol: run every prefix first, then make
@@ -444,12 +529,22 @@ def main() -> None:
                     traj.append(st)
                 proba = policy_feature_proba(traj)
                 actions.append([round(float(v), 3) for v in proba])
-                if decide_action(proba, tau) == "reinterpret":
-                    final_pred, _ = invoke_slow()
+                policy_action = raw_policy_action(proba)
+                routing_action = decide_action(proba, tau, is_final=True, wait_first=args.wait_first, rule=args.decision_rule)
+                if routing_action == "wait":
+                    # At the final prefix there is no next prefix; following the
+                    # training label convention, final-prefix wait resolves to
+                    # reinterpret (slow).
+                    routing_action = "reinterpret"
+                if routing_action == "reinterpret":
+                    final_pred, new_mem = invoke_slow()
+                    if new_mem:
+                        summ[si] = new_mem
                     source = "slow"
                 else:
                     final_pred = traj[-1]["pred"]
                     source = "full_commit"
+                decision_time = float(duration)
             else:
                 # True streaming: decide at every arriving prefix, commit early
                 # when confident, wait for more evidence otherwise.
@@ -460,38 +555,77 @@ def main() -> None:
                     st["prefix_sec"] = prefix_sec
                     traj.append(st)
                     proba = policy_feature_proba(traj)
-                    action = decide_action(proba, tau)
+                    is_final = bool(is_full) or (prefix_sec >= duration - 1e-6)
+                    policy_action = raw_policy_action(proba)
+                    action = decide_action(proba, tau, is_final=is_final, wait_first=args.wait_first, rule=args.decision_rule)
                     actions.append([round(float(v), 3) for v in proba])
                     if action == "reinterpret":
-                        final_pred, _ = invoke_slow()
+                        routing_action = "reinterpret"
+                        final_pred, new_mem = invoke_slow()
+                        if new_mem:
+                            summ[si] = new_mem
+                        decision_time = float(duration)
                         source = "slow"
                         break
                     if action == "commit":
+                        routing_action = "commit"
                         final_pred = st["pred"]
+                        decision_time = float(prefix_sec)
                         source = "fast"
                         break
                 if final_pred is None:
                     final_pred = traj[-1]["pred"]
+                    decision_time = float(duration)
                     source = "full_commit"
+                    routing_action = "commit"
 
-            loc = str(sample.get("local_summary") or "").strip() or str(sample.get("prev_summary") or "").strip()
-            summ[si] = loc
+            # Memory is carried by the running slow-axis summary: a slow call
+            # above wrote `summ[si] = new_summary`. On a fast/not-triggered
+            # utterance we keep the previous running summary unchanged (a fast
+            # commit does not fabricate new context). The annotation's summary
+            # is used only to seed the very first utterance of a stream.
+            if not any(str(x).strip() for x in summ.values()):
+                seed = str(sample.get("local_summary") or "").strip() or str(sample.get("prev_summary") or "").strip()
+                if seed:
+                    summ[si] = seed
 
             out.append({
                 "id": rec_id, "gold": gold, "final_emotion": final_pred, "source": source,
+                "decision_time_sec": round(decision_time, 4),
                 "video_length_sec": round(float(duration), 4),
+                "normalized_decision_ratio": round(decision_time / duration, 4) if duration > 0 else 1.0,
                 "action_scores": actions,
+                "policy_action": policy_action,
+                "routing_action": routing_action,
                 "fast_pred": traj[-1]["pred"],
             })
             done += 1
             if done % 10 == 0 or done == n_total:
-                print(f"[{done}/{n_total}] {rec_id} -> {final_pred} ({source})", flush=True)
+                print(f"[{done}/{n_total}] {rec_id} -> {final_pred} ({source}) t={decision_time:.2f}s", flush=True)
 
     n = len(out)
     acc = sum(1 for r in out if r["final_emotion"] == r["gold"]) / n if n else 0.0
     rr = sum(1 for r in out if r["source"] == "slow") / n if n else 0.0
+    atime = float(np.mean([r["decision_time_sec"] for r in out])) if out else 0.0
+    ndr = float(np.mean([r["normalized_decision_ratio"] for r in out])) if out else 0.0
+    policy_counts = dict(Counter(str(r.get("policy_action")) for r in out))
+    routing_counts = dict(Counter(str(r.get("routing_action")) for r in out))
+    policy_wait_rate = sum(1 for r in out if r.get("policy_action") == "wait") / n if n else 0.0
+    routing_wait_rate = sum(1 for r in out if r.get("routing_action") == "wait") / n if n else 0.0
     summary = {"utterances": n, "accuracy": round(acc, 4), "slow_call_rate": round(rr, 4),
-               "commit_tau": tau, "policy_bundle": str(args.policy_bundle)}
+               "avg_decision_time": round(atime, 4), "normalized_decision_ratio": round(ndr, 4),
+               "commit_tau": tau, "policy_bundle": str(args.policy_bundle),
+               "decision_rule": args.decision_rule, "decision_mode": args.decision_mode,
+               "policy_action_counts": policy_counts,
+               "routing_action_counts": routing_counts,
+               "policy_wait_rate": round(policy_wait_rate, 4),
+               "routing_wait_rate": round(routing_wait_rate, 4),
+               "wait_action_rate": round(policy_wait_rate, 4)}
+    if policy_wait_rate > 0:
+        print(f"[INFO] raw three-action policy (argmax) selected wait for {policy_wait_rate:.1%} of utterances; "
+              f"executed wait rate (routing_action) = {routing_wait_rate:.1%}. At the final prefix wait resolves "
+              "to reinterpret per the training-label convention; use --decision-mode incremental --wait-first "
+              "(or --decision-rule argmax) to make wait operational.", flush=True)
 
     out_path = Path(args.output_jsonl)
     out_path.parent.mkdir(parents=True, exist_ok=True)

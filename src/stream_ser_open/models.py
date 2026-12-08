@@ -35,11 +35,19 @@ def load_qwen_omni(model_path: str, adapter_path: str, device: torch.device) -> 
     # not. Fall back to the base model directory for the processor in that case.
     processor_source = adapter_path if adapter_path and Path(adapter_path, "preprocessor_config.json").exists() else model_path
     processor = Qwen2_5OmniProcessor.from_pretrained(processor_source, trust_remote_code=True)
+    if device.type == "cuda":
+        try:
+            import flash_attn  # noqa: F401
+            attn_impl = "flash_attention_2"
+        except ImportError:
+            attn_impl = "sdpa"  # flash-attn not installed: fall back gracefully
+    else:
+        attn_impl = "eager"
     base = Qwen2_5OmniForConditionalGeneration.from_pretrained(
         model_path,
         torch_dtype=resolve_dtype(device),
         trust_remote_code=True,
-        attn_implementation="flash_attention_2" if device.type == "cuda" else "eager",
+        attn_implementation=attn_impl,
     ).to(device)
     model = base.thinker
     if adapter_path:

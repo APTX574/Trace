@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Note: this example calls train_slow_meld.py (MELD slow head), whose defaults
+# are --max-pixels 100352 --prev-max-pixels 100352. The StreamMER/paper slow
+# recipe (training/train_slow_track.py + run_slow_batch.py) uses
+# --fps 2 --max-pixels 224*126=28224 (36 video tokens per frame). Pass those
+# values explicitly if you need the StreamMER resolution.
+
 PYTHONPATH=open/training python open/training/train_slow_meld.py \
   --model-path /path/to/qwen-omni \
   --train-states-jsonl /path/to/train_states.jsonl \

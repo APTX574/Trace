@@ -18,6 +18,7 @@ features used at training time.
 """
 
 import argparse
+import csv
 import json
 from pathlib import Path
 
@@ -229,6 +230,14 @@ def main():
         model_pipe = pack
     print("bundle kind:", kind, "| feature count:", len(feature_names), flush=True)
 
+    op = pack.get("operating_point", {}) if isinstance(pack, dict) else {}
+    stored_tau = op.get("dominance_tau", op.get("margin_tau"))
+    if stored_tau is not None and not (0.1 <= float(stored_tau) <= 0.9):
+        print(
+            f"WARN: bundle operating_point tau={stored_tau} is outside the calibrated sweep "
+            f"[0.1, 0.9]; the bundle metadata is inconsistent. "
+            "Use the sweep-selected tau below.", flush=True)
+
     traj = {str(json.loads(l)["sample_id"]): json.loads(l) for l in open(args.trajectory_jsonl, encoding="utf-8")}
     slow = {}
     for l in open(args.slow_jsonl, encoding="utf-8"):
@@ -311,20 +320,46 @@ def main():
                 continue
             rows.append((round(float(thr), 2), round(rr, 4), round(route_acc(utts, use), 4)))
 
-    best = min(rows, key=lambda r: abs(r[1] - args.target_rr)) if rows else None
+    # Prefer the highest accuracy among rows within +/-1.5 RR points of the
+    # paper's operating point (RR~=0.556), matching the training-time sweep;
+    # fall back to the closest RR if the tolerance band is empty.
+    near = [r for r in rows if abs(r[1] - args.target_rr) <= 0.015]
+    if near:
+        best = max(near, key=lambda r: (r[2], -abs(r[1] - args.target_rr)))
+    else:
+        best = min(rows, key=lambda r: abs(r[1] - args.target_rr)) if rows else None
     print("--- sweep rows (RR in range) ---", flush=True)
     for r in rows[:60]:
         print("  thresh=%.2f RR=%.4f acc=%.4f" % r, flush=True)
     print("best near target RR=%.3f: %s" % (args.target_rr, best), flush=True)
+    if best is not None:
+        print(
+            "Use this operating point with the online script:\n"
+            f"  --commit-tau {best[0]} --decision-mode full_trajectory\n"
+            f"  (sweep RR={best[1]}, accuracy={best[2]})",
+            flush=True,
+        )
 
     out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    with (out / "trigger_sweep.csv").open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["threshold", "rr", "accuracy"])
+        w.writerows(rows)
+    summary = {
+        "kind": kind,
+        "feature_names": use_names,
+        "matched": n,
+        "target_rr": args.target_rr,
+        "suggested_tau": best[0] if best else None,
+        "suggested_rr": best[1] if best else None,
+        "suggested_accuracy": best[2] if best else None,
+        "best_near_target": best,
+        "bundle_operating_point": op,
+        "sweep": rows,
+    }
     with (out / "summary.json").open("w", encoding="utf-8") as f:
-        json.dump(
-            {"kind": kind, "feature_names": use_names, "matched": n,
-             "best_near_target": best, "sweep": rows},
-            f, ensure_ascii=False, indent=2,
-        )
+        json.dump(summary, f, ensure_ascii=False, indent=2)
 
 
 if __name__ == "__main__":

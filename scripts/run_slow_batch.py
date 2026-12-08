@@ -6,11 +6,14 @@ prev_summary, target/gold) plus the fast trajectory JSONL produced by
 ``run_fast_prefix_belief.py``, and writes slow-axis eval records with the
 paper's reinterpretation output schema ``final_emotion / reason / new_summary``.
 
-The slow model receives the previous-context audio, the current target audio
-and the current target video (use_audio_in_video=True, fps=2, max_pixels=28224),
-mirroring the released slow LoRA checkpoint's training/eval configuration.
-The previous / next context clip is resolved from the input order inside each
-clip (or by the digit suffix of the clip filename, whichever is available).
+The slow model receives the previous-context audio, the current target audio,
+the current target video, and (when available) the next-context audio, with
+``use_audio_in_video=False``, ``fps=2`` and ``max_pixels=28224``. This matches
+the paper's slow training/eval protocol. Previous / next context clips are
+resolved with ``file_prev`` (current filename index -1/+1) by default, i.e. the
+temporally nearest clip in the dialogue timeline, which may belong to a
+different speaker. Use ``--no-use-file-neighbors`` to fall back to ordering by
+``step`` inside each clip.
 """
 
 import argparse
@@ -59,56 +62,96 @@ def normalize_label(value: Any, labels: List[str], default: str) -> str:
 
 
 def build_slow_prompt(sample: Dict[str, Any], labels: List[str]) -> str:
+    """Prompt identical to the training-time build_dual_video_prompt_direct (paper config)."""
     labels_str = ", ".join(labels)
-    speaker = str(sample.get("speaker", "") or "")
-    dialogue = first_text([sample.get("dialogue")])
-    history = first_text([sample.get("prev_summary")])
+    original = sample.get("original") if isinstance(sample.get("original"), dict) else {}
+    speaker = first_text([sample.get("speaker"), original.get("speaker")])
+    dialogue = first_text([sample.get("dialogue"), original.get("dialogue")])
+    history = first_text([
+        sample.get("latest_running_summary"),
+        sample.get("running_memory_summary"),
+        sample.get("history_running_summary_before"),
+        sample.get("prev_summary"),
+        original.get("prev_summary"),
+    ])
     prev = first_text([sample.get("previous_video_path")])
     nxt = first_text([sample.get("next_video_path")])
+    prev_source = str(sample.get("previous_video_source", "file_prev")).strip().lower()
+    if prev_source == "file_prev":
+        prev_desc = (
+            "Input 1 is audio from the temporally nearest previous clip in the same dialogue timeline. "
+            "It may belong to a different speaker, so use it only as short-range temporal context."
+        )
+    else:
+        prev_desc = (
+            "Input 1 is audio from the previous clip on the same speaker track as the target clip. "
+            "Use it only as speaker-history context."
+        )
     lines = [
         "Task: predict the target speaker's emotion in the current clip.",
-        "You may receive up to three multimodal inputs in this order:",
+        "You may receive up to four multimodal inputs in this order:",
         "1. optional previous-context audio",
         "2. the current target audio clip",
         "3. the current target video clip",
+        "4. optional next-context audio",
         "The current target audio and current target video describe the same clip and are the primary evidence.",
         "Prioritize the current target audio when judging subtle emotions, especially prosody, speaking rate, pauses, intensity, breathiness, pitch movement, trembling, laughter, crying, sighs, and voice quality changes.",
         "Use the current target video to verify or refine the emotion from facial expression, gaze, posture, and visible interaction context.",
-        "The previous-context audio is auxiliary context only.",
-        "Use previous-context audio only to resolve ambiguity in the current clip, never as the main basis for prediction.",
-        "Never predict the emotion of the previous clip.",
+        "The previous and next audios are auxiliary context only.",
+        "Use previous or next audio only to resolve ambiguity in the current clip, never as the main basis for prediction.",
+        "Never predict the emotion of the previous or next clip.",
         f"Valid emotion labels: {labels_str}.",
         "Return the final emotion label for the current clip.",
         "Do not output whether correction is needed.",
-        "Input 1 is audio from the temporally nearest previous clip in the same dialogue timeline. It may belong to a different speaker, so use it only as short-range temporal context.",
+        prev_desc,
     ]
     if not prev:
         lines.append("There is no valid previous-context audio for this sample. Do not infer missing context that is not provided.")
-    lines += [
-        f"Target speaker in the current clip: {speaker}.",
-        f'Current dialogue: "{dialogue}".',
-        f'History summary before the current clip: "{history}".',
-        "Use it as background state, not as a replacement for current evidence.",
-        "When audio and video disagree, trust the current target audio more for affective state unless the audio is clearly off-screen, corrupted, silent, or belongs to another speaker.",
-        "Focus on the target speaker's own voice rather than background music, sound effects, or other speakers.",
-        "Output strict JSON with keys:",
-        "- final_emotion: one label from valid set",
-        "- reason",
-        "- new_summary",
-    ]
-    return "\n".join(lines)
+    if not nxt:
+        lines.append("There is no valid next-context audio for this sample. Do not assume future evidence beyond the target clip.")
+    prompt = "\n".join(lines) + "\n"
+    if speaker:
+        prompt += f"Target speaker in the current clip: {speaker}.\n"
+    if dialogue:
+        prompt += f'Current dialogue: "{dialogue}".\n'
+    if history:
+        prompt += (
+            f'History summary before the current clip: "{history}".\n'
+            "Use it as background state, not as a replacement for current evidence.\n"
+        )
+    prompt += (
+        "When audio and video disagree, trust the current target audio more for affective state unless the audio is clearly off-screen, corrupted, silent, or belongs to another speaker.\n"
+        "Focus on the target speaker's own voice rather than background music, sound effects, or other speakers.\n"
+    )
+    prompt += "Output strict JSON with keys:\n- final_emotion: one label from valid set\n"
+    for key in ["reason", "new_summary"]:
+        prompt += f"- {key}\n"
+    return prompt
 
-
-def build_inputs(processor, sample: Dict[str, Any], prompt_text: str, fps: int, max_pixels: int, device: torch.device, use_audio_in_video: bool):
+def build_inputs(
+    processor,
+    sample: Dict[str, Any],
+    prompt_text: str,
+    fps: int,
+    max_pixels: int,
+    device: torch.device,
+    use_audio_in_video: bool = False,
+    include_next_audio: bool = True,
+):
     content: List[Dict[str, Any]] = []
     prev = first_text([sample.get("previous_video_path")])
     cur = first_text([sample.get("current_video_path")])
-    nxt = ""  # next-context audio is not used by the released slow axis
+    nxt = first_text([sample.get("next_video_path")]) if include_next_audio else ""
     if prev and os.path.exists(prev):
         content.append({"type": "audio", "audio": prev})
     if cur and os.path.exists(cur):
         content.append({"type": "audio", "audio": cur})
-        content.append({"type": "video", "video": cur, "fps": fps, "max_pixels": max_pixels})
+        content.append({
+            "type": "video", "video": cur, "fps": fps, "max_pixels": max_pixels,
+            # qwen-omni-utils 0.0.4 defaults min_pixels to 128*28*28, which is
+            # larger than 28224 and would trigger an assertion; keep it small.
+            "min_pixels": min(max_pixels, 28 * 28 * 4),
+        })
     if nxt and os.path.exists(nxt):
         content.append({"type": "audio", "audio": nxt})
     content.append({"type": "text", "text": prompt_text})
@@ -118,6 +161,8 @@ def build_inputs(processor, sample: Dict[str, Any], prompt_text: str, fps: int, 
     ]
     audios, _, videos = process_mm_info(conversation, use_audio_in_video=use_audio_in_video)
     text = processor.apply_chat_template(conversation, add_generation_prompt=True, tokenize=False)
+    if isinstance(text, list):  # transformers>=4.52 returns a list even with tokenize=False
+        text = text[0] if len(text) == 1 else "".join(text)
     return processor(
         text=[text], audio=audios, videos=videos,
         return_tensors="pt", padding=True, use_audio_in_video=use_audio_in_video,
@@ -183,8 +228,16 @@ def main() -> None:
     parser.add_argument("--max-pixels", type=int, default=28224)
     parser.add_argument("--max-new-tokens", type=int, default=96)
     parser.add_argument("--temperature", type=float, default=0.1)
-    parser.add_argument("--use-audio-in-video", type=lambda x: (str(x).lower() in {"1", "true", "yes"}), default=True)
+    parser.add_argument("--use-audio-in-video", type=lambda x: (str(x).lower() in {"1", "true", "yes"}), default=False,
+                        help="Embed audio into the video stream. The paper slow protocol uses False (current audio is a separate input).")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--shard-index", type=int, default=0)
+    parser.add_argument("--shard-count", type=int, default=1)
+    parser.add_argument("--max-samples", type=int, default=0)
+    parser.add_argument("--use-file-neighbors", action=argparse.BooleanOptionalAction, default=True,
+                        help="Resolve prev/next by current filename index -1/+1 (paper file_prev). Enabled by default; use --no-use-file-neighbors to order by step inside each clip.")
+    parser.add_argument("--include-next-audio", action=argparse.BooleanOptionalAction, default=True,
+                        help="Feed the next-context audio as Input 4 (paper protocol). The prompt still describes up to four inputs either way.")
     args = parser.parse_args()
 
     labels = [x.lower() for x in parse_csv(args.labels)]
@@ -193,6 +246,10 @@ def main() -> None:
     tokenizer = processor.tokenizer
 
     rows = load_jsonl(args.input_jsonl)
+    if args.shard_count > 1:
+        rows = rows[args.shard_index :: args.shard_count]
+    if args.max_samples > 0:
+        rows = rows[: args.max_samples]
     if args.trajectory_jsonl:
         traj = {json.loads(l)["sample_id"]: json.loads(l) for l in open(args.trajectory_jsonl, encoding="utf-8")}
         for r in rows:
@@ -207,16 +264,36 @@ def main() -> None:
     for i, sample in enumerate(rows):
         sid = str(sample.get("sample_id") or sample.get("id") or f"row_{i}")
         gold = normalize_label(sample.get(args.label_key) or sample.get("gt_emotion") or sample.get("emotion"), labels, args.default_label)
-        cur = first_text([sample.get("resolved_video_path"), sample.get("video_path")])
+        cur = first_text([sample.get("current_video_path"), sample.get("resolved_video_path"), sample.get("video_path")])
         if args.video_root and cur and not os.path.isabs(cur):
             cur = os.path.join(args.video_root, cur)
         sample["current_video_path"] = cur
-        pn = prev_next.get(sid, {})
-        sample["previous_video_path"] = first_text([sample.get("previous_video_path"), pn.get("previous_video_path", "")])
-        sample["next_video_path"] = first_text([sample.get("next_video_path"), pn.get("next_video_path", "")])
+        if args.use_file_neighbors:
+            def _neigh(path, delta):
+                import pathlib
+                pp = pathlib.Path(path)
+                st = pp.stem
+                if not st.isdigit():
+                    return ""
+                n = int(st) + delta
+                if n < 0:
+                    return ""
+                cand = pp.with_name(f"{n:0{len(st)}d}{pp.suffix}")
+                return str(cand) if os.path.exists(cand) else ""
+            sample["previous_video_path"] = _neigh(cur, -1)
+            sample["next_video_path"] = _neigh(cur, +1)
+            sample["previous_video_source"] = "file_prev"
+        else:
+            pn = prev_next.get(sid, {})
+            sample["previous_video_path"] = first_text([sample.get("previous_video_path"), pn.get("previous_video_path", "")])
+            sample["next_video_path"] = first_text([sample.get("next_video_path"), pn.get("next_video_path", "")])
+            sample["previous_video_source"] = "step"
 
         prompt_text = build_slow_prompt(sample, labels)
-        inputs = build_inputs(processor, sample, prompt_text, args.fps, args.max_pixels, device, args.use_audio_in_video)
+        inputs = build_inputs(
+            processor, sample, prompt_text, args.fps, args.max_pixels, device,
+            args.use_audio_in_video, args.include_next_audio,
+        )
         with torch.no_grad():
             generated = model.generate(
                 **inputs,
@@ -241,6 +318,13 @@ def main() -> None:
             "new_summary": str(parsed.get("new_summary", "")),
             "slow_output_raw": raw,
             "slow_output_valid_json": int(bool(parsed)),
+            "prompt": prompt_text,
+            "current_video_path": cur,
+            "previous_video_path": sample.get("previous_video_path", ""),
+            "next_video_path": sample.get("next_video_path", ""),
+            "previous_video_source": sample.get("previous_video_source", ""),
+            "use_audio_in_video": bool(args.use_audio_in_video),
+            "include_next_audio": bool(args.include_next_audio),
         })
         if (i + 1) % 10 == 0 or i + 1 == len(rows):
             print(f"[{i + 1}/{len(rows)}] {sid} -> {pred}", flush=True)
